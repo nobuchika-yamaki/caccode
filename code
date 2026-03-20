@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os
+import time
+from dataclasses import dataclass, replace
+from typing import List, Dict
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+
+
+def get_desktop_dir():
+    home = os.path.expanduser("~")
+    desktop = os.path.join(home, "Desktop")
+    return desktop if os.path.isdir(desktop) else home
+
+
+OUTDIR = os.path.join(get_desktop_dir(), "adaptation_complete")
+
+
+class Logger:
+    def __init__(self, path):
+        self.f = open(path, "w", encoding="utf-8")
+
+    def log(self, msg):
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] {msg}"
+        print(line, flush=True)
+        self.f.write(line + "\n")
+        self.f.flush()
+
+    def close(self):
+        self.f.close()
+
+
+@dataclass
+class Params:
+    n_trials: int = 80
+    T: int = 3000
+    burn_in: int = 200
+    window: int = 50
+
+    alpha: float = 0.35
+    k: float = 0.04
+
+    sigma0_sq: float = 0.3
+    w: float = 0.05
+    task_ratio: float = 0.05
+
+    init_low: float = -0.75
+    init_high: float = 0.75
+
+    seed: int = 42
+    eps_reg: float = 1e-10
+
+    noise_schedule: str = "none"
+    shock_time: int = 1500
+    shock_scale: float = 3.0
+
+    clip_state: float = 50.0
+    max_noise_total: float = 100.0
+
+
+def task_output(x, alpha):
+    x1, x2, x3 = x
+    y1 = x1 + x2 + alpha * (x1 + x2) * x3
+    y2 = x3
+    return np.array([y1, y2], dtype=np.float64)
+
+
+def jacobian(x, alpha):
+    x1, x2, x3 = x
+    return np.array([
+        [1.0 + alpha * x3, 1.0 + alpha * x3, alpha * (x1 + x2)],
+        [0.0, 0.0, 1.0]
+    ], dtype=np.float64)
+
+
+def projectors(J, eps=1e-10):
+    if not np.all(np.isfinite(J)):
+        return np.eye(3), np.zeros((3, 3))
+    JJt = J @ J.T + eps * np.eye(J.shape[0])
+    P_task = J.T @ np.linalg.pinv(JJt) @ J
+    P_task = 0.5 * (P_task + P_task.T)
+    P_null = np.eye(J.shape[1]) - P_task
+    P_null = 0.5 * (P_null + P_null.T)
+    return P_task, P_null
+
+
+def target_total_variance(t, p):
+    base = p.sigma0_sq * 3.0
+    if p.noise_schedule == "step_up" and t >= p.shock_time:
+        return base * p.shock_scale
+    if p.noise_schedule == "step_down" and t >= p.shock_time:
+        return base / p.shock_scale
+    return base
+
+
+def covariance_update(Sigma, J, p, total_target):
+    P_task, P_null = projectors(J, p.eps_reg)
+
+    total = min(max(float(total_target), p.eps_reg), p.max_noise_total)
+
+    n = 3
+    rank_task = max(1, min(n - 1, int(round(np.trace(P_task)))))
+    rank_null = n - rank_task
+
+    avg = total / n
+    sigma_t = p.task_ratio * avg
+    sigma_n = max((total - rank_task * sigma_t) / rank_null, p.eps_reg)
+
+    Sigma_star = sigma_t * P_task + sigma_n * P_null
+    Sigma_new = (1.0 - p.w) * Sigma + p.w * Sigma_star
+    Sigma_new = 0.5 * (Sigma_new + Sigma_new.T)
+
+    evals, evecs = np.linalg.eigh(Sigma_new)
+    evals = np.clip(evals, p.eps_reg, None)
+    Sigma_new = (evecs * evals) @ evecs.T
+    Sigma_new = 0.5 * (Sigma_new + Sigma_new.T)
+
+    tr = np.trace(Sigma_new)
+    if tr > 0:
+        Sigma_new *= total / tr
+
+    return Sigma_new
+
+
+def safe_cov(hist):
+    if len(hist) < 2:
+        return np.eye(3) * 1e-8
+    arr = np.array(hist, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        return np.eye(3) * 1e-8
+    C = np.cov(arr.T)
+    C = 0.5 * (C + C.T)
+    if not np.all(np.isfinite(C)):
+        return np.eye(3) * 1e-8
+    return C
+
+
+def safe_corr(x, y):
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    m = np.isfinite(x) & np.isfinite(y)
+    x = x[m]
+    y = y[m]
+    if len(x) < 3:
+        return np.nan
+    if np.std(x) < 1e-12 or np.std(y) < 1e-12:
+        return np.nan
+    return float(np.corrcoef(x, y)[0, 1])
+
+
+def sample_noise(rng, Sigma):
+    return rng.multivariate_normal(np.zeros(3), Sigma)
+
+
+def cohens_d(x, y):
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    x = x[np.isfinite(x)]
+    y = y[np.isfinite(y)]
+    if len(x) < 2 or len(y) < 2:
+        return np.nan
+    vx = np.var(x, ddof=1)
+    vy = np.var(y, ddof=1)
+    pooled = np.sqrt(((len(x) - 1) * vx + (len(y) - 1) * vy) / (len(x) + len(y) - 2))
+    if pooled < 1e-12:
+        return np.nan
+    return float((np.mean(x) - np.mean(y)) / pooled)
+
+
+def welch_stats(x, y):
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    x = x[np.isfinite(x)]
+    y = y[np.isfinite(y)]
+    if len(x) < 2 or len(y) < 2:
+        return np.nan, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan
+    t_stat, p_val = stats.ttest_ind(x, y, equal_var=False)
+    return (
+        float(np.mean(x)),
+        float(np.mean(y)),
+        float(np.std(x, ddof=1)),
+        float(np.std(y, ddof=1)),
+        float(t_stat),
+        float(p_val),
+        float(cohens_d(x, y)),
+    )
+
+
+def simulate_trial(p, seed):
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(p.init_low, p.init_high, 3).astype(np.float64)
+    Sigma = np.eye(3, dtype=np.float64) * p.sigma0_sq
+
+    hist: List[np.ndarray] = []
+    rows = []
+
+    for t in range(p.T):
+        x = np.clip(x, -p.clip_state, p.clip_state)
+
+        J = jacobian(x, p.alpha)
+        y = task_output(x, p.alpha)
+        P_task, P_null = projectors(J, p.eps_reg)
+
+        total_target = target_total_variance(t, p)
+        Sigma = covariance_update(Sigma, J, p, total_target)
+
+        u = -p.k * (J.T @ y)
+        xi = sample_noise(rng, Sigma)
+        x = x + u + xi
+        x = np.clip(x, -p.clip_state, p.clip_state)
+
+        hist.append(x.copy())
+        if len(hist) > p.window:
+            hist.pop(0)
+
+        S = safe_cov(hist)
+        cac = float(np.trace(P_null @ S @ P_null))
+        total_state_var = float(np.trace(S))
+        null_ratio = cac / total_state_var if total_state_var > 1e-10 else 0.0
+        err = float(np.linalg.norm(task_output(x, p.alpha)))
+        jac_fro = float(np.linalg.norm(J, ord="fro"))
+        noise_total_var = float(np.trace(Sigma))
+
+        rows.append([
+            t, err, cac, null_ratio, jac_fro, noise_total_var, total_state_var
+        ])
+
+    df = pd.DataFrame(
+        rows,
+        columns=[
+            "t", "error", "cac", "null_ratio",
+            "jacobian_fro", "noise_total_var", "state_total_var"
+        ]
+    )
+
+    early_mask = df["t"] < int(p.T * 0.2)
+    late_mask = df["t"] >= int(p.T * 0.8)
+    shock_pre_mask = (df["t"] >= max(0, p.shock_time - 50)) & (df["t"] < p.shock_time)
+    shock_post_mask = (df["t"] >= p.shock_time) & (df["t"] < min(p.T, p.shock_time + 50))
+    relearn_mask = (df["t"] >= p.shock_time) & (df["t"] < min(p.T, p.shock_time + int(p.T * 0.2)))
+
+    early = df[early_mask]
+    late = df[late_mask]
+    shock_pre = df[shock_pre_mask]
+    shock_post = df[shock_post_mask]
+    relearn = df[relearn_mask]
+
+    baseline_level = float(early["error"].mean())
+    recovery_time = np.nan
+    if p.noise_schedule == "none":
+        recovery_time = 0.0
+    else:
+        post = df[df["t"] >= p.shock_time]
+        for _, row in post.iterrows():
+            if row["error"] <= baseline_level:
+                recovery_time = float(row["t"] - p.shock_time)
+                break
+
+    learning_speed = float(early["error"].iloc[0] - early["error"].iloc[-1]) if len(early) > 2 else np.nan
+    relearning_speed = float(relearn["error"].iloc[0] - relearn["error"].iloc[-1]) if len(relearn) > 2 else np.nan
+
+    delta_error_shock = float(shock_post["error"].mean() - shock_pre["error"].mean()) if len(shock_pre) > 0 and len(shock_post) > 0 else np.nan
+    delta_cac_shock = float(shock_post["cac"].mean() - shock_pre["cac"].mean()) if len(shock_pre) > 0 and len(shock_post) > 0 else np.nan
+    delta_null_ratio_shock = float(shock_post["null_ratio"].mean() - shock_pre["null_ratio"].mean()) if len(shock_pre) > 0 and len(shock_post) > 0 else np.nan
+
+    return df, {
+        "early_error": float(early["error"].mean()),
+        "late_error": float(late["error"].mean()),
+        "early_cac": float(early["cac"].mean()),
+        "late_cac": float(late["cac"].mean()),
+        "early_null_ratio": float(early["null_ratio"].mean()),
+        "late_null_ratio": float(late["null_ratio"].mean()),
+        "early_jacobian": float(early["jacobian_fro"].mean()),
+        "late_jacobian": float(late["jacobian_fro"].mean()),
+        "early_noise_total_var": float(early["noise_total_var"].mean()),
+        "late_noise_total_var": float(late["noise_total_var"].mean()),
+        "recovery_time": recovery_time,
+        "learning_speed": learning_speed,
+        "relearning_speed": relearning_speed,
+        "delta_error_shock": delta_error_shock,
+        "delta_cac_shock": delta_cac_shock,
+        "delta_null_ratio_shock": delta_null_ratio_shock,
+        "r_cac_error_late": safe_corr(late["cac"].to_numpy(), late["error"].to_numpy()),
+        "r_cac_jacobian_late": safe_corr(late["cac"].to_numpy(), late["jacobian_fro"].to_numpy()),
+        "r_dcac_derr_late": safe_corr(np.diff(late["cac"].to_numpy()), np.diff(late["error"].to_numpy()))
+    }
+
+
+def build_conditions(base):
+    return {
+        "baseline": base,
+        "shock_up": replace(base, noise_schedule="step_up"),
+        "shock_down": replace(base, noise_schedule="step_down"),
+        "k_low": replace(base, k=0.01),
+        "k_high": replace(base, k=0.1),
+    }
+
+
+def plot_line(ts, col, path):
+    plt.figure(figsize=(9, 5))
+    for cond in ts["condition"].unique():
+        d = ts[ts["condition"] == cond]
+        plt.plot(d["t"], d[col], label=cond)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(path, dpi=300)
+    plt.close()
+
+
+def plot_bar(sm, col, path):
+    plt.figure(figsize=(9, 5))
+    order = list(sm["condition"].unique())
+    vals = [sm[sm["condition"] == c][col].mean() for c in order]
+    plt.bar(order, vals)
+    plt.xticks(rotation=30)
+    plt.tight_layout()
+    plt.savefig(path, dpi=300)
+    plt.close()
+
+
+def plot_hist(sm, col, path):
+    plt.figure(figsize=(9, 5))
+    for cond in sm["condition"].unique():
+        vals = sm[sm["condition"] == cond][col].to_numpy()
+        vals = vals[np.isfinite(vals)]
+        if len(vals) > 0:
+            plt.hist(vals, bins=18, alpha=0.35, label=cond)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(path, dpi=300)
+    plt.close()
+
+
+def main():
+    os.makedirs(OUTDIR, exist_ok=True)
+    logger = Logger(os.path.join(OUTDIR, "run_log.txt"))
+
+    base = Params()
+    conds = build_conditions(base)
+
+    all_trial_summaries = []
+    all_ts = []
+
+    for name, p in conds.items():
+        logger.log(name)
+        rng = np.random.default_rng(p.seed)
+        seeds = rng.integers(0, 1_000_000_000, p.n_trials)
+
+        cond_dfs = []
+
+        for i, s in enumerate(seeds, start=1):
+            df, summ = simulate_trial(p, int(s))
+            df["condition"] = name
+            cond_dfs.append(df)
+
+            summ["condition"] = name
+            summ["trial"] = i
+            all_trial_summaries.append(summ)
+
+            if i % 10 == 0 or i == p.n_trials:
+                logger.log(f"{name}: trial {i}/{p.n_trials}")
+
+        cond_all = pd.concat(cond_dfs, ignore_index=True)
+        cond_mean = cond_all.groupby("t").mean(numeric_only=True).reset_index()
+        cond_mean["condition"] = name
+        all_ts.append(cond_mean)
+
+    ts = pd.concat(all_ts, ignore_index=True)
+    sm = pd.DataFrame(all_trial_summaries)
+
+    ts.to_csv(os.path.join(OUTDIR, "timeseries.csv"), index=False)
+    sm.to_csv(os.path.join(OUTDIR, "summary.csv"), index=False)
+
+    plot_line(ts, "error", os.path.join(OUTDIR, "error.png"))
+    plot_line(ts, "cac", os.path.join(OUTDIR, "cac.png"))
+    plot_line(ts, "null_ratio", os.path.join(OUTDIR, "null_ratio.png"))
+    plot_line(ts, "jacobian_fro", os.path.join(OUTDIR, "jacobian_fro.png"))
+    plot_line(ts, "noise_total_var", os.path.join(OUTDIR, "noise_total_var.png"))
+
+    plot_bar(sm, "late_error", os.path.join(OUTDIR, "late_error.png"))
+    plot_bar(sm, "late_cac", os.path.join(OUTDIR, "late_cac.png"))
+    plot_bar(sm, "late_null_ratio", os.path.join(OUTDIR, "late_null_ratio.png"))
+    plot_bar(sm, "recovery_time", os.path.join(OUTDIR, "recovery_time.png"))
+    plot_bar(sm, "learning_speed", os.path.join(OUTDIR, "learning_speed.png"))
+    plot_bar(sm, "relearning_speed", os.path.join(OUTDIR, "relearning_speed.png"))
+    plot_bar(sm, "delta_error_shock", os.path.join(OUTDIR, "delta_error_shock.png"))
+    plot_bar(sm, "delta_cac_shock", os.path.join(OUTDIR, "delta_cac_shock.png"))
+    plot_bar(sm, "delta_null_ratio_shock", os.path.join(OUTDIR, "delta_null_ratio_shock.png"))
+
+    plot_hist(sm, "recovery_time", os.path.join(OUTDIR, "hist_recovery_time.png"))
+    plot_hist(sm, "r_cac_error_late", os.path.join(OUTDIR, "hist_r_cac_error_late.png"))
+    plot_hist(sm, "delta_error_shock", os.path.join(OUTDIR, "hist_delta_error_shock.png"))
+
+    results_rows: List[Dict] = []
+
+    comps = [
+        ("baseline", "shock_up", "late_null_ratio"),
+        ("baseline", "shock_up", "late_error"),
+        ("baseline", "shock_up", "late_cac"),
+        ("baseline", "shock_up", "recovery_time"),
+        ("baseline", "shock_up", "delta_error_shock"),
+        ("baseline", "shock_up", "delta_cac_shock"),
+        ("baseline", "shock_up", "delta_null_ratio_shock"),
+        ("baseline", "shock_up", "r_cac_error_late"),
+        ("baseline", "shock_up", "r_cac_jacobian_late"),
+        ("baseline", "shock_up", "r_dcac_derr_late"),
+        ("k_high", "k_low", "recovery_time"),
+        ("k_high", "k_low", "late_error"),
+        ("k_high", "k_low", "late_null_ratio"),
+        ("k_high", "k_low", "learning_speed"),
+        ("k_high", "k_low", "relearning_speed"),
+        ("shock_up", "shock_down", "recovery_time"),
+        ("shock_up", "shock_down", "late_error"),
+        ("shock_up", "shock_down", "late_null_ratio"),
+    ]
+
+    for a, b, metric in comps:
+        xa = sm[sm["condition"] == a][metric].to_numpy()
+        xb = sm[sm["condition"] == b][metric].to_numpy()
+        mean_a, mean_b, sd_a, sd_b, t_stat, p_val, d = welch_stats(xa, xb)
+        results_rows.append({
+            "comparison": f"{a}_vs_{b}",
+            "metric": metric,
+            "mean_a": mean_a,
+            "mean_b": mean_b,
+            "sd_a": sd_a,
+            "sd_b": sd_b,
+            "t": t_stat,
+            "p": p_val,
+            "cohens_d": d
+        })
+
+    results_stats = pd.DataFrame(results_rows)
+    results_stats.to_csv(os.path.join(OUTDIR, "results_stats.csv"), index=False)
+
+    cond_summary_rows = []
+    for cond in sm["condition"].unique():
+        d = sm[sm["condition"] == cond]
+        cond_summary_rows.append({
+            "condition": cond,
+            "n_trials": int(len(d)),
+            "early_error_mean": float(d["early_error"].mean()),
+            "early_error_sd": float(d["early_error"].std(ddof=1)),
+            "late_error_mean": float(d["late_error"].mean()),
+            "late_error_sd": float(d["late_error"].std(ddof=1)),
+            "early_cac_mean": float(d["early_cac"].mean()),
+            "early_cac_sd": float(d["early_cac"].std(ddof=1)),
+            "late_cac_mean": float(d["late_cac"].mean()),
+            "late_cac_sd": float(d["late_cac"].std(ddof=1)),
+            "early_null_ratio_mean": float(d["early_null_ratio"].mean()),
+            "early_null_ratio_sd": float(d["early_null_ratio"].std(ddof=1)),
+            "late_null_ratio_mean": float(d["late_null_ratio"].mean()),
+            "late_null_ratio_sd": float(d["late_null_ratio"].std(ddof=1)),
+            "early_jacobian_mean": float(d["early_jacobian"].mean()),
+            "late_jacobian_mean": float(d["late_jacobian"].mean()),
+            "early_noise_total_var_mean": float(d["early_noise_total_var"].mean()),
+            "late_noise_total_var_mean": float(d["late_noise_total_var"].mean()),
+            "recovery_time_mean": float(d["recovery_time"].mean()),
+            "recovery_time_sd": float(d["recovery_time"].std(ddof=1)),
+            "learning_speed_mean": float(d["learning_speed"].mean()),
+            "learning_speed_sd": float(d["learning_speed"].std(ddof=1)),
+            "relearning_speed_mean": float(d["relearning_speed"].mean()),
+            "relearning_speed_sd": float(d["relearning_speed"].std(ddof=1)),
+            "delta_error_shock_mean": float(d["delta_error_shock"].mean()),
+            "delta_error_shock_sd": float(d["delta_error_shock"].std(ddof=1)),
+            "delta_cac_shock_mean": float(d["delta_cac_shock"].mean()),
+            "delta_cac_shock_sd": float(d["delta_cac_shock"].std(ddof=1)),
+            "delta_null_ratio_shock_mean": float(d["delta_null_ratio_shock"].mean()),
+            "delta_null_ratio_shock_sd": float(d["delta_null_ratio_shock"].std(ddof=1)),
+            "r_cac_error_late_mean": float(d["r_cac_error_late"].mean()),
+            "r_cac_error_late_sd": float(d["r_cac_error_late"].std(ddof=1)),
+            "r_cac_jacobian_late_mean": float(d["r_cac_jacobian_late"].mean()),
+            "r_dcac_derr_late_mean": float(d["r_dcac_derr_late"].mean()),
+        })
+
+    condition_summary = pd.DataFrame(cond_summary_rows)
+    condition_summary.to_csv(os.path.join(OUTDIR, "condition_summary.csv"), index=False)
+
+    key_lines = []
+    for _, row in condition_summary.iterrows():
+        key_lines.append(
+            f"{row['condition']}: "
+            f"late_error={row['late_error_mean']:.6f}±{row['late_error_sd']:.6f}, "
+            f"late_cac={row['late_cac_mean']:.6f}±{row['late_cac_sd']:.6f}, "
+            f"late_null_ratio={row['late_null_ratio_mean']:.6f}±{row['late_null_ratio_sd']:.6f}, "
+            f"recovery_time={row['recovery_time_mean']:.6f}±{row['recovery_time_sd']:.6f}"
+        )
+    with open(os.path.join(OUTDIR, "results_key_numbers.txt"), "w", encoding="utf-8") as f:
+        for line in key_lines:
+            f.write(line + "\n")
+
+    for line in key_lines:
+        logger.log(line)
+
+    logger.close()
+
+
+if __name__ == "__main__":
+    main()
